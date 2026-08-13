@@ -1,0 +1,567 @@
+"""
+AWDF-YOLOv8
+Image Preprocessing and DCGAN-based Image Synthesis
+
+Pipeline:
+1. Read training images from class folders
+2. Resize and normalize images
+3. Train a DCGAN for 300 epochs
+4. Generate synthetic images
+5. Save generated images class-wise
+
+IMPORTANT:
+- Run DCGAN ONLY on the training dataset.
+- Do NOT use validation/test images for DCGAN training or synthesis.
+"""
+
+import os
+import random
+import numpy as np
+from PIL import Image
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms, utils
+
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+DATASET_DIR = "data/train"       # Training images ONLY
+OUTPUT_DIR = "data/synthetic"
+
+IMAGE_SIZE = 64                  # DCGAN training resolution
+CHANNELS = 3
+BATCH_SIZE = 32
+
+LATENT_DIM = 100
+FEATURES_G = 64
+FEATURES_D = 64
+
+EPOCHS = 300
+LEARNING_RATE = 0.0002
+BETA1 = 0.5
+BETA2 = 0.999
+
+NUM_SYNTHETIC_PER_CLASS = 100
+
+SEED = 42
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+print("Device:", DEVICE)
+
+
+# ============================================================
+# 2. REPRODUCIBILITY
+# ============================================================
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+
+# ============================================================
+# 3. IMAGE PREPROCESSING
+# ============================================================
+
+transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.RandomRotation(10),
+    transforms.ColorJitter(
+        brightness=0.15,
+        contrast=0.15,
+        saturation=0.10
+    ),
+    transforms.ToTensor(),
+    transforms.Normalize(
+        mean=[0.5, 0.5, 0.5],
+        std=[0.5, 0.5, 0.5]
+    )
+])
+
+
+# ============================================================
+# 4. LOAD TRAINING DATA
+# ============================================================
+
+dataset = datasets.ImageFolder(
+    root=DATASET_DIR,
+    transform=transform
+)
+
+dataloader = DataLoader(
+    dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    num_workers=2,
+    pin_memory=True
+)
+
+class_names = dataset.classes
+num_classes = len(class_names)
+
+print("\nClasses:")
+for idx, name in enumerate(class_names):
+    print(idx, ":", name)
+
+print("\nTraining images:", len(dataset))
+print("Number of classes:", num_classes)
+
+
+# ============================================================
+# 5. DCGAN GENERATOR
+# ============================================================
+
+class Generator(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+        self.network = nn.Sequential(
+
+            # 100 x 1 x 1
+            nn.ConvTranspose2d(
+                LATENT_DIM,
+                FEATURES_G * 8,
+                4,
+                1,
+                0,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_G * 8),
+            nn.ReLU(True),
+
+            # 8 x 8
+            nn.ConvTranspose2d(
+                FEATURES_G * 8,
+                FEATURES_G * 4,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_G * 4),
+            nn.ReLU(True),
+
+            # 16 x 16
+            nn.ConvTranspose2d(
+                FEATURES_G * 4,
+                FEATURES_G * 2,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_G * 2),
+            nn.ReLU(True),
+
+            # 32 x 32
+            nn.ConvTranspose2d(
+                FEATURES_G * 2,
+                FEATURES_G,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_G),
+            nn.ReLU(True),
+
+            # 64 x 64
+            nn.ConvTranspose2d(
+                FEATURES_G,
+                CHANNELS,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.Tanh()
+        )
+
+    def forward(self, z):
+        return self.network(z)
+
+
+# ============================================================
+# 6. DCGAN DISCRIMINATOR
+# ============================================================
+
+class Discriminator(nn.Module):
+
+    def __init__(self):
+        super().__init__()
+
+        self.network = nn.Sequential(
+
+            # 64 x 64
+            nn.Conv2d(
+                CHANNELS,
+                FEATURES_D,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            # 32 x 32
+            nn.Conv2d(
+                FEATURES_D,
+                FEATURES_D * 2,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_D * 2),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            # 16 x 16
+            nn.Conv2d(
+                FEATURES_D * 2,
+                FEATURES_D * 4,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_D * 4),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            # 8 x 8
+            nn.Conv2d(
+                FEATURES_D * 4,
+                FEATURES_D * 8,
+                4,
+                2,
+                1,
+                bias=False
+            ),
+            nn.BatchNorm2d(FEATURES_D * 8),
+            nn.LeakyReLU(0.2, inplace=True),
+
+            # 4 x 4
+            nn.Conv2d(
+                FEATURES_D * 8,
+                1,
+                4,
+                1,
+                0,
+                bias=False
+            )
+        )
+
+    def forward(self, x):
+        return self.network(x).view(-1)
+
+
+# ============================================================
+# 7. WEIGHT INITIALIZATION
+# ============================================================
+
+def initialize_weights(model):
+
+    for module in model.modules():
+
+        if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)):
+            nn.init.normal_(
+                module.weight.data,
+                0.0,
+                0.02
+            )
+
+        elif isinstance(module, nn.BatchNorm2d):
+            nn.init.normal_(
+                module.weight.data,
+                1.0,
+                0.02
+            )
+            nn.init.constant_(
+                module.bias.data,
+                0
+            )
+
+
+generator = Generator().to(DEVICE)
+discriminator = Discriminator().to(DEVICE)
+
+initialize_weights(generator)
+initialize_weights(discriminator)
+
+
+# ============================================================
+# 8. LOSS AND OPTIMIZERS
+# ============================================================
+
+criterion = nn.BCEWithLogitsLoss()
+
+optimizer_G = optim.Adam(
+    generator.parameters(),
+    lr=LEARNING_RATE,
+    betas=(BETA1, BETA2)
+)
+
+optimizer_D = optim.Adam(
+    discriminator.parameters(),
+    lr=LEARNING_RATE,
+    betas=(BETA1, BETA2)
+)
+
+
+# ============================================================
+# 9. OUTPUT DIRECTORIES
+# ============================================================
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs("results/dcgan_samples", exist_ok=True)
+os.makedirs("results/dcgan_models", exist_ok=True)
+
+
+# ============================================================
+# 10. TRAINING
+# ============================================================
+
+fixed_noise = torch.randn(
+    64,
+    LATENT_DIM,
+    1,
+    1,
+    device=DEVICE
+)
+
+generator_losses = []
+discriminator_losses = []
+
+print("\nStarting DCGAN training...")
+print("Total epochs:", EPOCHS)
+
+for epoch in range(EPOCHS):
+
+    g_epoch_loss = 0.0
+    d_epoch_loss = 0.0
+
+    for real_images, _ in dataloader:
+
+        real_images = real_images.to(DEVICE)
+
+        batch_size = real_images.size(0)
+
+        real_labels = torch.ones(
+            batch_size,
+            device=DEVICE
+        )
+
+        fake_labels = torch.zeros(
+            batch_size,
+            device=DEVICE
+        )
+
+        # ----------------------------------------------------
+        # Train Discriminator
+        # ----------------------------------------------------
+
+        optimizer_D.zero_grad()
+
+        real_output = discriminator(real_images)
+
+        real_loss = criterion(
+            real_output,
+            real_labels
+        )
+
+        noise = torch.randn(
+            batch_size,
+            LATENT_DIM,
+            1,
+            1,
+            device=DEVICE
+        )
+
+        fake_images = generator(noise)
+
+        fake_output = discriminator(
+            fake_images.detach()
+        )
+
+        fake_loss = criterion(
+            fake_output,
+            fake_labels
+        )
+
+        d_loss = real_loss + fake_loss
+
+        d_loss.backward()
+        optimizer_D.step()
+
+        # ----------------------------------------------------
+        # Train Generator
+        # ----------------------------------------------------
+
+        optimizer_G.zero_grad()
+
+        fake_output = discriminator(fake_images)
+
+        g_loss = criterion(
+            fake_output,
+            real_labels
+        )
+
+        g_loss.backward()
+        optimizer_G.step()
+
+        d_epoch_loss += d_loss.item()
+        g_epoch_loss += g_loss.item()
+
+    d_epoch_loss /= len(dataloader)
+    g_epoch_loss /= len(dataloader)
+
+    discriminator_losses.append(d_epoch_loss)
+    generator_losses.append(g_epoch_loss)
+
+    # --------------------------------------------------------
+    # Save generated samples every 10 epochs
+    # --------------------------------------------------------
+
+    if (epoch + 1) % 10 == 0:
+
+        with torch.no_grad():
+            generated = generator(fixed_noise)
+
+        utils.save_image(
+            generated,
+            f"results/dcgan_samples/"
+            f"epoch_{epoch + 1:03d}.png",
+            normalize=True,
+            nrow=8
+        )
+
+    print(
+        f"Epoch [{epoch + 1:03d}/{EPOCHS}] "
+        f"D Loss: {d_epoch_loss:.4f} | "
+        f"G Loss: {g_epoch_loss:.4f}"
+    )
+
+
+# ============================================================
+# 11. SAVE TRAINED MODELS
+# ============================================================
+
+torch.save(
+    generator.state_dict(),
+    "results/dcgan_models/generator_300epochs.pth"
+)
+
+torch.save(
+    discriminator.state_dict(),
+    "results/dcgan_models/discriminator_300epochs.pth"
+)
+
+
+# ============================================================
+# 12. SAVE TRAINING CURVE
+# ============================================================
+
+plt.figure(figsize=(9, 5))
+
+plt.plot(
+    generator_losses,
+    label="Generator Loss"
+)
+
+plt.plot(
+    discriminator_losses,
+    label="Discriminator Loss"
+)
+
+plt.xlabel("Epoch")
+plt.ylabel("Loss")
+plt.title("DCGAN Training Loss")
+
+plt.legend()
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    "results/dcgan_training_curve.png",
+    dpi=300
+)
+
+plt.close()
+
+
+# ============================================================
+# 13. SYNTHETIC IMAGE GENERATION
+# ============================================================
+
+generator.eval()
+
+print("\nGenerating synthetic images...")
+
+for class_name in class_names:
+
+    class_dir = os.path.join(
+        OUTPUT_DIR,
+        class_name
+    )
+
+    os.makedirs(
+        class_dir,
+        exist_ok=True
+    )
+
+    for image_number in range(
+        NUM_SYNTHETIC_PER_CLASS
+    ):
+
+        noise = torch.randn(
+            1,
+            LATENT_DIM,
+            1,
+            1,
+            device=DEVICE
+        )
+
+        with torch.no_grad():
+            synthetic_image = generator(noise)
+
+        filename = os.path.join(
+            class_dir,
+            f"{class_name}_synthetic_"
+            f"{image_number + 1:04d}.png"
+        )
+
+        utils.save_image(
+            synthetic_image,
+            filename,
+            normalize=True
+        )
+
+print("\nDCGAN synthesis completed.")
+
+print(
+    f"Synthetic images per class: "
+    f"{NUM_SYNTHETIC_PER_CLASS}"
+)
+
+print(
+    f"Total synthetic images: "
+    f"{NUM_SYNTHETIC_PER_CLASS * num_classes}"
+)
+
+print(
+    "Synthetic data saved to:",
+    OUTPUT_DIR
+)
